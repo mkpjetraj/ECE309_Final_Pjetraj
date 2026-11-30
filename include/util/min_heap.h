@@ -32,30 +32,35 @@ public:
     explicit MinHeap(Less less = Less()) : less_(std::move(less)) {}
 
     // Adds value. O(log n).
+    // put it at the end of the array then let it climb up to where it goes
     void push(T value) {
-        // TODO: append to data_, then sift the new element up.
-        // Clue: compare with less_(a, b), never a < b. Some element types
-        // (e.g. the provided memory_store.cpp's Scored struct) have no
-        // operator<, and a min-heap of std::greater must still work.
-        (void)value;
+        data_.push_back(std::move(value));
+        sift_up(data_.size() - 1);
     }
 
     // The smallest element. Throws std::out_of_range if empty. O(1).
+    // smallest is always at index 0
     const T& top() const {
-        // TODO
-        throw std::out_of_range("MinHeap::top not implemented");
+        if (data_.empty()) throw std::out_of_range("top on empty heap");
+        return data_[0];
     }
 
     // Removes and returns the smallest element. Throws std::out_of_range if
     // empty. O(log n).
+    // save the root, move the last item into the root spot, shrink, then
+    // let that item sink back down
     T pop() {
-        // TODO: save the root, move the last element to the root, shrink,
-        // sift down, return the saved root.
-        // Clue: check empty() first. With one element, there is no "last
-        // element" to move: just take it and pop_back().
-        // Clue: T result = std::move(data_[0]); then move the last element
-        // into slot 0 (moving avoids copying big strings).
-        throw std::out_of_range("MinHeap::pop not implemented");
+        if (data_.empty()) throw std::out_of_range("pop on empty heap");
+
+        T result = std::move(data_[0]);
+        if (data_.size() == 1) {   // only one item, nothing to move into its spot
+            data_.pop_back();
+            return result;
+        }
+        data_[0] = std::move(data_.back());   // move not copy so big strings arent copied
+        data_.pop_back();
+        sift_down(0);
+        return result;
     }
 
     std::size_t size() const noexcept { return data_.size(); }
@@ -63,14 +68,34 @@ public:
     void        clear() noexcept { data_.clear(); }
 
 private:
-    // ===== YOUR HELPERS AND MEMBERS =====
-    // Children of index i are 2i+1 and 2i+2; its parent is (i-1)/2.
-    // Suggested: void sift_up(std::size_t i);  void sift_down(std::size_t i);
-    // Clue: use std::size_t (not int) for indices, or -Wsign-compare warns
-    // every time you compare with data_.size(). Careful: (i-1)/2 with i == 0
-    // underflows, so sift_up must stop at i == 0.
-    // Clue: in sift_down, the right child may not exist: check
-    // 2*i+2 < data_.size() before reading it. Swap with the SMALLER child.
+    // children of i are 2i+1 and 2i+2, parent of i is (i-1)/2.
+    // only ever compare with less_ (never <) so lambdas, std::greater and
+    // structs with no operator< (like Scored in memory_store.cpp) all work
+
+    // move item i up while its smaller than its parent.
+    // stop at 0 so (i-1)/2 doesnt underflow
+    void sift_up(std::size_t i) {
+        while (i > 0) {
+            std::size_t parent = (i - 1) / 2;
+            if (!less_(data_[i], data_[parent])) break;   // parent is smaller or equal, done
+            std::swap(data_[i], data_[parent]);
+            i = parent;
+        }
+    }
+
+    // move item i down while one of its children is smaller.
+    // always swap with the SMALLER child, and check the right child exists
+    void sift_down(std::size_t i) {
+        while (2 * i + 1 < data_.size()) {   // has at least a left child
+            std::size_t child = 2 * i + 1;
+            std::size_t right = 2 * i + 2;
+            if (right < data_.size() && less_(data_[right], data_[child])) child = right;
+
+            if (!less_(data_[child], data_[i])) break;   // smaller child isnt smaller, done
+            std::swap(data_[i], data_[child]);
+            i = child;
+        }
+    }
 
     std::vector<T> data_;
     Less           less_;
@@ -82,24 +107,26 @@ private:
 // Must keep a MinHeap of at most k items (the k largest seen so far, with
 // the smallest of them on top), so it runs in O(n log k) time and O(k) extra
 // space. Items that compare equal may come out in any order.
+//
+// heap holds the best k so far with the worst of them on top. a new item
+// only gets in if it beats that worst one. each item costs at most log k
 template <typename T, typename Less = std::less<T>>
 std::vector<T> top_k(const std::vector<T>& items, std::size_t k, Less less = Less()) {
-    // TODO: keep a MinHeap<T, Less> of at most k items. For each item: if
-    // the heap has fewer than k items, push it; otherwise, if the heap's top
-    // is less than the item, pop the top and push the item. At the end, pop
-    // everything (smallest first) and return it reversed.
-    //
-    // Clues:
-    //  * k == 0: return {} BEFORE the loop (top() on an empty heap throws).
-    //  * Build the heap WITH the comparator:  MinHeap<T, Less> heap(less);
-    //    Writing  MinHeap<T, Less> heap;  fails for lambdas ("use of deleted
-    //    function ... lambda") because a lambda can't be default-constructed.
-    //  * "top is less than the item" means  less(heap.top(), item),  not
-    //    heap.top() < item.  Read less(a, b) as "a is WORSE than b": the heap
-    //    keeps the k best items with the worst of them on top.
-    //  * std::reverse (from <algorithm>) flips a vector.
-    (void)items;
-    (void)k;
-    (void)less;
-    return {};
+    if (k == 0) return {};   // return before anything calls top() on an empty heap
+
+    MinHeap<T, Less> heap(less);   // pass less in, lambdas cant be default constructed
+    for (const T& item : items) {
+        if (heap.size() < k) {
+            heap.push(item);                   // not full yet, keep it
+        } else if (less(heap.top(), item)) {   // worst kept one is worse than item
+            heap.pop();
+            heap.push(item);
+        }
+    }
+
+    // pops come out worst first, so flip it to get best first
+    std::vector<T> out;
+    while (!heap.empty()) out.push_back(heap.pop());
+    std::reverse(out.begin(), out.end());
+    return out;
 }
