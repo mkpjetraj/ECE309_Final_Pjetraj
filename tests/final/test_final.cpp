@@ -38,8 +38,14 @@
 #include "util/lru_cache.h"
 #include "util/min_heap.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <memory>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -192,5 +198,140 @@ TEST(index_ranking_and_ties) {
 // =========================================================================
 // Your tests (at least 12 more). Spec §8 lists what they must cover.
 // =========================================================================
+
+// ----- heap (spec §8 item 1) -----
+
+// top() and pop() on an empty heap throw, including after it was emptied
+TEST(heap_empty_throws) {
+    MinHeap<int> h;
+    CHECK_THROWS(h.top(), std::out_of_range);
+    CHECK_THROWS(h.pop(), std::out_of_range);
+    h.push(7);
+    CHECK_EQ(h.pop(), 7);
+    CHECK(h.empty());
+    CHECK_THROWS(h.top(), std::out_of_range);
+    CHECK_THROWS(h.pop(), std::out_of_range);
+}
+
+// k = 0 gives nothing, k > n gives every item largest first (duplicates kept)
+TEST(heap_top_k_edge_cases) {
+    std::vector<int> v{5, 1, 9, 3, 9, 7};
+    CHECK(top_k(v, 0).empty());
+    CHECK_EQ(top_k(v, 2), (std::vector<int>{9, 9}));
+    CHECK_EQ(top_k(v, 100), (std::vector<int>{9, 9, 7, 5, 3, 1}));
+    CHECK(top_k(std::vector<int>{}, 3).empty());
+}
+
+// top_k on random data matches the front of a full descending sort
+TEST(heap_top_k_matches_full_sort) {
+    std::mt19937 rng(42);
+    std::vector<int> v;
+    for (int i = 0; i < 1000; i++) v.push_back(rng() % 500);   // lots of duplicates
+    std::vector<int> sorted = v;
+    std::sort(sorted.begin(), sorted.end(), std::greater<int>());   // largest first
+
+    std::size_t ks[] = {1, 10, 100, 1000};
+    for (std::size_t k : ks) {
+        std::vector<int> want;   // the first k of the full sort
+        for (std::size_t i = 0; i < k; i++) want.push_back(sorted[i]);
+        CHECK_EQ(top_k(v, k), want);
+    }
+}
+
+// required printout: top_k with k = 10 vs std::sort on 100,000 random numbers
+TEST(heap_timing_top_k_vs_sort) {
+    std::mt19937 rng(7);
+    std::vector<int> v;
+    for (int i = 0; i < 100000; i++) v.push_back(rng() % 1000000);
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<int> best = top_k(v, 10);
+    auto t1 = std::chrono::steady_clock::now();
+    std::vector<int> sorted = v;
+    std::sort(sorted.begin(), sorted.end(), std::greater<int>());
+    auto t2 = std::chrono::steady_clock::now();
+
+    double heap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    double sort_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    std::printf("    [timing] n=100000: top_k(k=10) %.3f ms, std::sort %.3f ms\n", heap_ms, sort_ms);
+
+    std::vector<int> want;   // both ways should give the same top 10
+    for (int i = 0; i < 10; i++) want.push_back(sorted[i]);
+    CHECK_EQ(best, want);
+}
+
+// ----- lru (spec §8 item 2) -----
+
+// get() moves an entry to the front, and put() on an existing key updates it
+// without evicting anything
+TEST(lru_get_refreshes_and_put_updates) {
+    LruCache<std::string, int> c(3);
+    c.put("a", 1);
+    c.put("b", 2);
+    c.put("c", 3);
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"c", "b", "a"}));
+    REQUIRE(c.get("a") != nullptr);
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"a", "c", "b"}));
+
+    c.put("b", 20);   // update, not insert
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"b", "a", "c"}));
+    REQUIRE(c.get("b") != nullptr);
+    CHECK_EQ(*c.get("b"), 20);
+    CHECK_EQ(c.size(), std::size_t{3});
+    CHECK_EQ(c.stats().evictions, std::size_t{0});
+}
+
+// capacity 0 never stores anything; capacity 1 keeps only the newest
+TEST(lru_capacity_zero_and_one) {
+    LruCache<std::string, int> zero(0);
+    zero.put("a", 1);
+    CHECK_EQ(zero.size(), std::size_t{0});
+    CHECK(zero.get("a") == nullptr);
+    CHECK(zero.keys_mru_to_lru().empty());
+
+    LruCache<std::string, int> one(1);
+    one.put("a", 1);
+    one.put("b", 2);
+    CHECK(!one.contains("a"));
+    REQUIRE(one.get("b") != nullptr);
+    CHECK_EQ(*one.get("b"), 2);
+    CHECK_EQ(one.stats().evictions, std::size_t{1});
+}
+
+// erase the head, a middle node, then the tail, checking the order each time
+TEST(lru_erase_head_middle_tail) {
+    LruCache<std::string, int> c(5);
+    for (const char* k : {"a", "b", "c", "d", "e"}) c.put(k, 0);   // order e d c b a
+    CHECK(c.erase("e"));   // head
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"d", "c", "b", "a"}));
+    CHECK(c.erase("c"));   // middle
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"d", "b", "a"}));
+    CHECK(c.erase("a"));   // tail
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"d", "b"}));
+    CHECK(!c.erase("zzz"));   // not there
+    CHECK_EQ(c.size(), std::size_t{2});
+    CHECK_EQ(c.stats().evictions, std::size_t{0});   // erase is not an eviction
+
+    c.put("x", 1);   // the list still works after all that
+    c.put("y", 1);
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<std::string>{"y", "x", "d", "b"}));
+}
+
+// hit, miss and eviction counts; contains() changes neither stats nor order
+TEST(lru_stats_counts) {
+    LruCache<int, int> c(2);
+    CHECK(c.get(1) == nullptr);   // miss
+    c.put(1, 10);
+    c.put(2, 20);
+    CHECK(c.get(1) != nullptr);   // hit
+    CHECK(c.get(1) != nullptr);   // hit
+    c.put(3, 30);                 // evicts 2
+    CHECK(c.get(2) == nullptr);   // miss
+    CHECK(c.contains(3));
+    CHECK_EQ(c.keys_mru_to_lru(), (std::vector<int>{3, 1}));
+    CHECK_EQ(c.stats().hits, std::size_t{2});
+    CHECK_EQ(c.stats().misses, std::size_t{2});
+    CHECK_EQ(c.stats().evictions, std::size_t{1});
+}
 
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
