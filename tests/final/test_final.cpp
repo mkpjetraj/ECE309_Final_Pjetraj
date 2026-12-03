@@ -334,4 +334,141 @@ TEST(lru_stats_counts) {
     CHECK_EQ(c.stats().evictions, std::size_t{1});
 }
 
+// ----- bst (spec §8 item 3) -----
+
+// ids of the tree in in-order (should always come out sorted)
+static std::vector<std::uint64_t> in_order_ids(const MemoryIndex& t) {
+    std::vector<std::uint64_t> ids;
+    t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+    return ids;
+}
+
+// leaf and one-child removes (the two-children case is the given example).
+// tree: 50 at the root, 30 and 70 under it, 40 is 30's right child,
+// 80 is 70's right child
+TEST(bst_remove_leaf_and_one_child) {
+    MemoryIndex t;
+    for (std::uint64_t id : {50, 30, 70, 40, 80}) REQUIRE(t.insert(MemoryRecord{id, "m"}));
+    CHECK(t.remove(40));   // leaf
+    CHECK_EQ(in_order_ids(t), (std::vector<std::uint64_t>{30, 50, 70, 80}));
+    CHECK(t.remove(70));   // one child (80 moves up)
+    CHECK_EQ(in_order_ids(t), (std::vector<std::uint64_t>{30, 50, 80}));
+    CHECK(!t.remove(999));   // not there
+    CHECK_EQ(t.size(), std::size_t{3});
+}
+
+// removing the root in all three cases: two children, one child, leaf
+TEST(bst_remove_root) {
+    MemoryIndex t;
+    for (std::uint64_t id : {50, 30, 70, 60, 65}) REQUIRE(t.insert(MemoryRecord{id, "m"}));
+    CHECK(t.remove(50));   // two children: successor 60 takes over, its child 65 moves up
+    CHECK_EQ(in_order_ids(t), (std::vector<std::uint64_t>{30, 60, 65, 70}));
+    CHECK(t.find(50) == nullptr);
+    CHECK(t.remove(60));   // root again, still two children
+    CHECK(t.remove(30));
+    CHECK(t.remove(65));   // root now has one child (70)
+    CHECK_EQ(in_order_ids(t), (std::vector<std::uint64_t>{70}));
+    CHECK(t.remove(70));   // root is a leaf
+    CHECK_EQ(t.size(), std::size_t{0});
+    CHECK_EQ(t.height(), std::size_t{0});
+    CHECK(t.insert(MemoryRecord{5, "again"}));   // still usable
+    CHECK_EQ(t.size(), std::size_t{1});
+}
+
+// a duplicate id is rejected and changes nothing; in-order is sorted
+TEST(bst_duplicate_rejected_in_order_sorted) {
+    MemoryIndex t;
+    for (std::uint64_t id : {8, 3, 10, 1, 6, 14, 4, 7, 13}) REQUIRE(t.insert(MemoryRecord{id, "m"}));
+    CHECK(!t.insert(MemoryRecord{6, "duplicate"}));
+    REQUIRE(t.find(6) != nullptr);
+    CHECK_EQ(t.find(6)->text, std::string("m"));   // old text kept
+    CHECK_EQ(t.size(), std::size_t{9});
+    CHECK_EQ(in_order_ids(t), (std::vector<std::uint64_t>{1, 3, 4, 6, 7, 8, 10, 13, 14}));
+}
+
+// height() of a hand-drawn shape:
+//   level 1:  8
+//   level 2:  3, 10
+//   level 3:  1, 6 (under 3)   14 (under 10)
+//   level 4:  4, 7 (under 6)   13 (under 14)
+TEST(bst_height_hand_drawn) {
+    MemoryIndex t;
+    CHECK_EQ(t.height(), std::size_t{0});   // empty
+    t.insert(MemoryRecord{8, "m"});
+    CHECK_EQ(t.height(), std::size_t{1});   // one node
+    for (std::uint64_t id : {3, 10, 1, 6, 14, 4, 7, 13}) t.insert(MemoryRecord{id, "m"});
+    CHECK_EQ(t.height(), std::size_t{4});   // 8 -> 3 -> 6 -> 4 is the longest path
+}
+
+// required printout: height after inserting ids 1..1000 in order vs shuffled
+TEST(bst_height_sequential_vs_shuffled) {
+    std::vector<std::uint64_t> ids;
+    for (std::uint64_t i = 1; i <= 1000; i++) ids.push_back(i);
+
+    MemoryIndex in_order;
+    for (std::uint64_t id : ids) in_order.insert(MemoryRecord{id, "m"});
+
+    std::mt19937 rng(3);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    MemoryIndex shuffled;
+    for (std::uint64_t id : ids) shuffled.insert(MemoryRecord{id, "m"});
+
+    std::printf("    [height] n=1000: sequential ids %zu, shuffled ids %zu\n",
+                in_order.height(), shuffled.height());
+
+    CHECK_EQ(in_order.height(), std::size_t{1000});   // one long right spine
+    CHECK(shuffled.height() < 100);                    // random order stays much shorter
+    CHECK_EQ(shuffled.size(), std::size_t{1000});
+}
+
+// ----- ctx (spec §8 item 4) -----
+
+// system, pinned and recent items are never dropped, even if that leaves
+// the total over budget
+TEST(ctx_protected_items_survive) {
+    std::vector<ContextItem> items{
+        {Role::System, 30, false},      // 0  protected (system)
+        {Role::Tool, 30, true},         // 1  protected (pinned)
+        {Role::Tool, 30, false},        // 2  droppable
+        {Role::User, 30, false}};       // 3  protected (recent)
+    ContextPlan p = select_context(items, 10, 1);
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{0, 1, 3}));
+    CHECK_EQ(p.total_tokens, std::size_t{90});
+    CHECK(p.over_budget);   // still too big, but nothing else may go
+}
+
+// tool results go first, then assistant, then user; oldest first on ties
+TEST(ctx_drops_tools_first_then_oldest) {
+    std::vector<ContextItem> items{
+        {Role::User, 10, false},        // 0  dropped 5th (user goes last)
+        {Role::Assistant, 10, false},   // 1  dropped 3rd (oldest assistant)
+        {Role::Tool, 10, false},        // 2  dropped 1st (oldest tool)
+        {Role::Assistant, 10, false},   // 3  dropped 4th
+        {Role::Tool, 10, false},        // 4  dropped 2nd
+        {Role::User, 10, false}};       // 5  recent: protected
+    CHECK_EQ(select_context(items, 50, 1).keep, (std::vector<std::size_t>{0, 1, 3, 4, 5}));
+    CHECK_EQ(select_context(items, 40, 1).keep, (std::vector<std::size_t>{0, 1, 3, 5}));
+    CHECK_EQ(select_context(items, 30, 1).keep, (std::vector<std::size_t>{0, 3, 5}));
+    CHECK_EQ(select_context(items, 20, 1).keep, (std::vector<std::size_t>{0, 5}));
+    ContextPlan p = select_context(items, 10, 1);
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{5}));
+    CHECK_EQ(p.total_tokens, std::size_t{10});
+    CHECK(!p.over_budget);
+}
+
+// fits already: nothing dropped, over_budget false; empty input works too
+TEST(ctx_fits_keeps_everything) {
+    std::vector<ContextItem> items{
+        {Role::System, 5, false}, {Role::Tool, 5, false}, {Role::User, 5, false}};
+    ContextPlan p = select_context(items, 15, 0);   // exactly at the budget
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{0, 1, 2}));
+    CHECK_EQ(p.total_tokens, std::size_t{15});
+    CHECK(!p.over_budget);
+
+    ContextPlan empty = select_context({}, 0, 2);
+    CHECK(empty.keep.empty());
+    CHECK_EQ(empty.total_tokens, std::size_t{0});
+    CHECK(!empty.over_budget);
+}
+
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
