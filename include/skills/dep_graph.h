@@ -78,4 +78,9 @@ private:
     //            std::vector<std::string>& path, std::vector<std::string>* out,
     //            std::string* error) const;
     // (or write it as a free function in an anonymous namespace in the .cpp).
+
+    // color: 0 = white (not seen), 1 = gray (on the path), 2 = black (done)
+    bool dfs(const std::string& node, std::unordered_map<std::string, int>& color,
+             std::vector<std::string>& path, std::vector<std::string>* out,
+             std::string* error) const;
 };
