@@ -471,4 +471,198 @@ TEST(ctx_fits_keeps_everything) {
     CHECK(!empty.over_budget);
 }
 
+// ----- pol (spec §8 item 5) -----
+
+// allowlist: listed program allowed, anything else denied (with a reason)
+TEST(pol_allowlist_allow_deny) {
+    AllowlistPolicy p({"ls", "git"});
+    CommandRequest req;
+    req.program = "git";
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);
+    req.program = "rm";
+    Decision d = p.evaluate(req);
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("allowlist"));
+    CHECK(!d.reason.empty());
+
+    AllowlistPolicy none({});   // empty list allows nothing
+    req.program = "ls";
+    CHECK(none.evaluate(req).kind == Decision::Kind::Deny);
+}
+
+// patterns: any pattern found in the command line denies; empty patterns
+// are ignored (every string "contains" the empty string)
+TEST(pol_patterns_deny_and_ignore_empty) {
+    ArgumentPatternPolicy p({"", "rm -rf", ";"});
+    CommandRequest req;
+    req.program = "rm";
+    req.args = {"-rf", "/tmp/x"};
+    CHECK(p.evaluate(req).kind == Decision::Kind::Deny);   // "rm -rf /tmp/x"
+    req.program = "ls";
+    req.args = {"-l"};
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);  // only "" would match
+    req.args = {"a;b"};
+    CHECK(p.evaluate(req).kind == Decision::Kind::Deny);   // ";" inside an argument
+}
+
+// confirm: listed program asks, anything else allowed
+TEST(pol_confirm_ask_and_allow) {
+    ConfirmPolicy p({"git"});
+    CommandRequest req;
+    req.program = "git";
+    Decision d = p.evaluate(req);
+    CHECK(d.kind == Decision::Kind::Ask);
+    CHECK_EQ(d.policy, std::string("confirm"));
+    req.program = "ls";
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);
+}
+
+// rate limit: denied requests are not recorded, the window refills over
+// time, and max 0 denies everything
+TEST(pol_rate_limit_refills_and_zero) {
+    ManualClock clock(0);
+    RateLimitPolicy p(1, 5.0, clock);   // at most 1 per 5 s
+    CommandRequest req;
+    req.program = "ls";
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);   // t = 0
+    clock.advance(4);
+    CHECK(p.evaluate(req).kind == Decision::Kind::Deny);    // t = 4: still inside
+    CHECK_EQ(p.tracked(), std::size_t{1});                  // the deny was not recorded
+    clock.advance(1);
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);   // t = 5: 0 has left
+    clock.advance(100);
+    CHECK(p.evaluate(req).kind == Decision::Kind::Allow);   // long gap
+    CHECK_EQ(p.tracked(), std::size_t{1});
+
+    RateLimitPolicy zero(0, 5.0, clock);
+    CHECK(zero.evaluate(req).kind == Decision::Kind::Deny);
+    CHECK_EQ(zero.tracked(), std::size_t{0});
+}
+
+// chain: empty chain denies, null child rejected, all-allow gives Allow,
+// and a Deny first means nothing after it runs
+TEST(pol_chain_empty_null_and_short_circuit) {
+    PolicyChain empty;
+    CommandRequest req;
+    req.program = "ls";
+    Decision d = empty.evaluate(req);
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("chain"));
+    CHECK(!empty.add(nullptr));
+    CHECK_EQ(empty.size(), std::size_t{0});
+
+    PolicyChain all_ok;
+    all_ok.add(std::make_unique<FixedPolicy>(Decision::Kind::Allow, "a"));
+    all_ok.add(std::make_unique<FixedPolicy>(Decision::Kind::Allow, "b"));
+    CHECK(all_ok.evaluate(req).kind == Decision::Kind::Allow);
+
+    auto ask = std::make_unique<FixedPolicy>(Decision::Kind::Ask, "ask");
+    FixedPolicy* ask_ptr = ask.get();
+    PolicyChain deny_first;
+    deny_first.add(std::make_unique<FixedPolicy>(Decision::Kind::Deny, "no"));
+    deny_first.add(std::move(ask));
+    CHECK_EQ(deny_first.evaluate(req).policy, std::string("no"));
+    CHECK_EQ(ask_ptr->calls, 0);   // Deny beats a later Ask, which never runs
+}
+
+// a chain inside a chain: the inner Deny comes back unchanged, still naming
+// the policy that made it
+TEST(pol_nested_chain) {
+    auto inner = std::make_unique<PolicyChain>();
+    inner->add(std::make_unique<AllowlistPolicy>(std::vector<std::string>{"ls"}));
+    PolicyChain outer;
+    outer.add(std::make_unique<ConfirmPolicy>(std::vector<std::string>{"git"}));
+    outer.add(std::move(inner));
+
+    CommandRequest req;
+    req.program = "rm";
+    Decision d = outer.evaluate(req);
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("allowlist"));   // not "chain"
+    req.program = "ls";
+    CHECK(outer.evaluate(req).kind == Decision::Kind::Allow);
+}
+
+// ----- graph (spec §8 item 6) -----
+
+// a straight chain a -> b -> c loads c, b, a; starting partway works too
+TEST(graph_chain_order) {
+    DepGraph g;
+    for (const char* n : {"a", "b", "c"}) g.add_node(n);
+    g.add_edge("a", "b");
+    g.add_edge("b", "c");
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"c", "b", "a"}));
+    REQUIRE(g.order_from("b", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"c", "b"}));
+    CHECK(!g.add_node("a"));       // duplicate node
+    CHECK(!g.add_edge("a", "b"));  // duplicate edge
+    CHECK(!g.add_edge("zz", "a")); // from must be a node
+}
+
+// a diamond loads every skill exactly once
+TEST(graph_diamond_each_once) {
+    DepGraph g;
+    for (const char* n : {"top", "left", "right", "base"}) g.add_node(n);
+    g.add_edge("top", "left");
+    g.add_edge("top", "right");
+    g.add_edge("left", "base");
+    g.add_edge("right", "base");
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("top", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"base", "left", "right", "top"}));
+    CHECK_EQ(order.size(), std::size_t{4});   // base only once
+}
+
+// a self-loop and a three-node cycle give the exact messages; an unknown
+// root is reported too
+TEST(graph_cycle_messages) {
+    DepGraph g;
+    for (const char* n : {"self", "a", "b", "c"}) g.add_node(n);
+    g.add_edge("self", "self");
+    g.add_edge("a", "b");
+    g.add_edge("b", "c");
+    g.add_edge("c", "a");
+    std::vector<std::string> order;
+    std::string error;
+    CHECK(!g.order_from("self", &order, &error));
+    CHECK_EQ(error, std::string("cycle: self -> self"));
+    CHECK(!g.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> b -> c -> a"));
+    CHECK(!g.order_from("b", &order, &error));
+    CHECK_EQ(error, std::string("cycle: b -> c -> a -> b"));   // starts at the root
+    CHECK(!g.order_from("nope", &order, &error));
+    CHECK_EQ(error, std::string("unknown: nope"));
+}
+
+// a requirement that was never added gives the exact missing message
+TEST(graph_missing_requirement) {
+    DepGraph g;
+    g.add_node("release-notes");
+    g.add_edge("release-notes", "changelog-format");   // never added as a node
+    std::vector<std::string> order;
+    std::string error;
+    CHECK(!g.order_from("release-notes", &order, &error));
+    CHECK_EQ(error, std::string("missing: changelog-format (required by release-notes)"));
+}
+
+// dependents: nearest first, alphabetical on ties, never the name itself
+TEST(graph_dependents_order) {
+    DepGraph g;
+    for (const char* n : {"base", "zeta", "alpha", "top"}) g.add_node(n);
+    g.add_edge("zeta", "base");    // distance 1
+    g.add_edge("alpha", "base");   // distance 1
+    g.add_edge("top", "zeta");     // distance 2
+    CHECK_EQ(g.dependents("base"), (std::vector<std::string>{"alpha", "zeta", "top"}));
+    CHECK(g.dependents("top").empty());
+    CHECK(g.dependents("not-a-node").empty());
+
+    g.add_edge("base", "top");     // now a cycle back to base
+    CHECK_EQ(g.dependents("base"), (std::vector<std::string>{"alpha", "zeta", "top"}));
+}
+
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
++
