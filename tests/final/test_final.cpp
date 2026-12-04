@@ -664,5 +664,78 @@ TEST(graph_dependents_order) {
     CHECK_EQ(g.dependents("base"), (std::vector<std::string>{"alpha", "zeta", "top"}));
 }
 
+// ----- index (spec §8 item 7) -----
+
+// a word repeated in one document posts that document only once; words are
+// lowercased and split on punctuation (tokenize rules)
+TEST(index_postings_once_per_doc) {
+    SkillIndex ix;
+    ix.add(0, "csv csv CSV report");
+    ix.add(1, "read the CSV-file");
+    ix.add(2, "git summary");
+    REQUIRE(ix.postings("csv") != nullptr);
+    CHECK_EQ(*ix.postings("csv"), (std::vector<std::size_t>{0, 1}));   // 0 only once
+    REQUIRE(ix.postings("file") != nullptr);
+    CHECK_EQ(*ix.postings("file"), (std::vector<std::size_t>{1}));
+    CHECK(ix.postings("nothing") == nullptr);
+    CHECK_EQ(ix.word_count(), std::size_t{7});   // csv report read the file git summary
+}
+
+// ranking edge cases: empty query, unknown words, k = 0, a repeated query
+// word only counts once, and equal scores go to the smaller id
+TEST(index_ranking_edge_cases) {
+    SkillIndex ix;
+    ix.add(0, "alpha beta");
+    ix.add(1, "beta gamma");
+    ix.add(2, "alpha beta gamma");
+    ix.add(3, "delta");
+    CHECK(ix.search("", 5).empty());
+    CHECK(ix.search("zzz", 5).empty());
+    CHECK(ix.search("beta", 0).empty());
+    CHECK_EQ(ix.search("beta", 10), (std::vector<std::size_t>{0, 1, 2}));        // all tie: by id
+    CHECK_EQ(ix.search("beta beta beta", 2), (std::vector<std::size_t>{0, 1}));  // still score 1 each
+    CHECK_EQ(ix.search("alpha gamma", 10), (std::vector<std::size_t>{2, 0, 1})); // 2 has both words
+}
+
+// required printout: average time per query for search vs linear_search on
+// 100, 1,000 and 5,000 generated documents. Both must give the same answers.
+TEST(index_timing_vs_linear) {
+    int sizes[] = {100, 1000, 5000};
+    for (int n : sizes) {
+        std::mt19937 rng(1);
+
+        // n documents of 12 random words from a 2,000 word vocabulary
+        std::vector<std::string> docs;
+        SkillIndex ix;
+        for (int i = 0; i < n; i++) {
+            std::string doc;
+            for (int w = 0; w < 12; w++) doc += "w" + std::to_string(rng() % 2000) + " ";
+            docs.push_back(doc);
+            ix.add(i, doc);
+        }
+
+        // 50 three-word queries (the linear scan is slow, so not too many)
+        std::vector<std::string> queries;
+        for (int q = 0; q < 50; q++) {
+            std::string query;
+            for (int w = 0; w < 3; w++) query += "w" + std::to_string(rng() % 2000) + " ";
+            queries.push_back(query);
+        }
+
+        std::vector<std::vector<std::size_t>> fast, slow;
+        auto t0 = std::chrono::steady_clock::now();
+        for (const std::string& q : queries) fast.push_back(ix.search(q, 5));
+        auto t1 = std::chrono::steady_clock::now();
+        for (const std::string& q : queries) slow.push_back(linear_search(docs, q, 5));
+        auto t2 = std::chrono::steady_clock::now();
+
+        double index_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 50;
+        double linear_ms = std::chrono::duration<double, std::milli>(t2 - t1).count() / 50;
+        std::printf("    [timing] docs=%d: index %.4f ms/query, linear %.4f ms/query\n",
+                    n, index_ms, linear_ms);
+
+        CHECK(fast == slow);   // same rankings both ways
+    }
+}
+
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
-+
